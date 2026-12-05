@@ -13,16 +13,30 @@ from typing import Optional
 _SECRET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".session_secret")
 
 
-def _load_or_create_secret() -> bytes:
-    env_secret = os.environ.get("APP_SECRET_KEY")
+def _is_production() -> bool:
+    return bool(os.environ.get("VERCEL") or os.environ.get("DATABASE_URL"))
+
+
+_CACHED_SECRET: Optional[bytes] = None
+
+
+def _get_secret_key() -> bytes:
+    global _CACHED_SECRET
+    env_secret = os.environ.get("APP_SECRET_KEY", "").strip()
     if env_secret:
-        return env_secret.encode("utf-8")
+        _CACHED_SECRET = env_secret.encode("utf-8")
+        return _CACHED_SECRET
+    if _is_production():
+        raise RuntimeError("APP_SECRET_KEY environment variable must be set in production.")
+    if _CACHED_SECRET is not None:
+        return _CACHED_SECRET
     if os.path.exists(_SECRET_FILE):
         try:
             with open(_SECRET_FILE, "r", encoding="utf-8") as f:
                 val = f.read().strip()
                 if val:
-                    return val.encode("utf-8")
+                    _CACHED_SECRET = val.encode("utf-8")
+                    return _CACHED_SECRET
         except OSError:
             pass
     generated = secrets.token_hex(32)
@@ -31,10 +45,10 @@ def _load_or_create_secret() -> bytes:
             f.write(generated)
     except OSError:
         pass
-    return generated.encode("utf-8")
+    _CACHED_SECRET = generated.encode("utf-8")
+    return _CACHED_SECRET
 
 
-SECRET_KEY = _load_or_create_secret()
 PBKDF2_ITERATIONS = 260_000
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 
@@ -71,7 +85,7 @@ def create_session_token(user_id: int, role: str) -> str:
     }
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
-    sig = hmac.new(SECRET_KEY, payload_b64.encode("ascii"), hashlib.sha256).digest()
+    sig = hmac.new(_get_secret_key(), payload_b64.encode("ascii"), hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
     return f"{payload_b64}.{sig_b64}"
 
@@ -82,7 +96,7 @@ def verify_session_token(token: Optional[str]) -> Optional[dict]:
         return None
     try:
         payload_b64, sig_b64 = token.split(".", 1)
-        expected_sig = hmac.new(SECRET_KEY, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        expected_sig = hmac.new(_get_secret_key(), payload_b64.encode("ascii"), hashlib.sha256).digest()
         expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
         if not hmac.compare_digest(sig_b64, expected_b64):
             return None

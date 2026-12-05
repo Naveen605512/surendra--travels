@@ -42,7 +42,7 @@ def _send_email_provider(to_email: str, subject: str, body: str, from_email: str
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=4) as resp:
                 if 200 <= resp.status < 300:
                     return "sent", "resend"
         except Exception as exc:
@@ -59,7 +59,7 @@ def _send_email_provider(to_email: str, subject: str, body: str, from_email: str
             msg["From"] = smtp_user or from_email
             msg["To"] = to_email
             msg.set_content(body)
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=8) as server:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=4) as server:
                 if os.environ.get("SMTP_TLS", "true").lower() == "true":
                     server.starttls()
                 if smtp_user and smtp_pass:
@@ -95,7 +95,7 @@ def _send_whatsapp_provider(to_phone: str, message: str) -> tuple[str, str]:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=4) as resp:
                 if 200 <= resp.status < 300:
                     return "sent", "whatsapp_cloud_api"
         except Exception as exc:
