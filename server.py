@@ -16,7 +16,7 @@ from auth import (
     verify_password,
     verify_session_token,
 )
-from db import get_connection, get_pricing_config_map, init_db, row_to_dict, rows_to_list
+from db import get_connection, get_pricing_config_map, init_db, insert_returning_id, row_to_dict, rows_to_list
 from geo import INDIA_DESTINATIONS, RAJAHMUNDRY_CENTER, RAJAHMUNDRY_MAX_PICKUP_KM, RAJAHMUNDRY_PICKUPS, compute_route_info
 from notifications import (
     build_wa_link,
@@ -33,6 +33,18 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 def _clean_user(user: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in user.items() if k != "password_hash"}
+
+
+def _parse_optional_int(body: Dict[str, Any], key: str, default: Optional[int]) -> Optional[int]:
+    """Return existing default when key is omitted, None when blank/None, or int otherwise."""
+    if key not in body:
+        return default
+    val = body.get(key)
+    if val is None:
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    return int(val)
 
 
 def _generate_booking_id(conn) -> str:
@@ -134,9 +146,11 @@ class VoyageHandler(BaseHTTPRequestHandler):
         return row_to_dict(user_row) if user_row else None
 
     def _set_session_cookie_header(self, token: str, clear: bool = False) -> Dict[str, str]:
+        is_https = bool(os.environ.get("VERCEL") or self.headers.get("X-Forwarded-Proto", "").lower() == "https")
+        secure_flag = "; Secure" if is_https else ""
         if clear:
-            return {"Set-Cookie": f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"}
-        return {"Set-Cookie": f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"}
+            return {"Set-Cookie": f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax{secure_flag}; Max-Age=0"}
+        return {"Set-Cookie": f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax{secure_flag}; Max-Age=604800"}
 
     def _require_admin(self, conn) -> Optional[Dict[str, Any]]:
         user = self._get_current_user(conn)
@@ -186,6 +200,10 @@ class VoyageHandler(BaseHTTPRequestHandler):
         conn = get_connection()
         try:
             self._handle_api_get(path, query, conn)
+        except ValueError:
+            self._send_json(400, {"error": "Invalid request parameter."})
+        except Exception:
+            self._send_json(500, {"error": "Internal server error."})
         finally:
             conn.close()
 
@@ -196,6 +214,10 @@ class VoyageHandler(BaseHTTPRequestHandler):
         conn = get_connection()
         try:
             self._handle_api_post(path, body, conn)
+        except ValueError:
+            self._send_json(400, {"error": "Invalid request parameter."})
+        except Exception:
+            self._send_json(500, {"error": "Internal server error."})
         finally:
             conn.close()
 
@@ -206,6 +228,10 @@ class VoyageHandler(BaseHTTPRequestHandler):
         conn = get_connection()
         try:
             self._handle_api_put(path, body, conn)
+        except ValueError:
+            self._send_json(400, {"error": "Invalid request parameter."})
+        except Exception:
+            self._send_json(500, {"error": "Internal server error."})
         finally:
             conn.close()
 
@@ -215,6 +241,10 @@ class VoyageHandler(BaseHTTPRequestHandler):
         conn = get_connection()
         try:
             self._handle_api_delete(path, conn)
+        except ValueError:
+            self._send_json(400, {"error": "Invalid request parameter."})
+        except Exception:
+            self._send_json(500, {"error": "Internal server error."})
         finally:
             conn.close()
 
@@ -374,7 +404,7 @@ class VoyageHandler(BaseHTTPRequestHandler):
             rows = conn.execute(
                 """SELECT MAX(customer_name) AS name,
                           MAX(customer_email) AS email,
-                          customer_phone AS phone,
+                          MAX(customer_phone) AS phone,
                           MAX(pickup_location) AS address,
                           COUNT(id) AS booking_count,
                           COALESCE(SUM(CASE WHEN status != 'Cancelled' THEN estimated_price ELSE 0 END), 0) AS total_spent,
@@ -612,12 +642,13 @@ class VoyageHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Please enter your name and review comment."})
                 return
             now = datetime.now().isoformat(timespec="seconds")
-            cur = conn.execute(
+            new_id = insert_returning_id(
+                conn,
                 "INSERT INTO reviews (customer_name, location, rating, comment, trip_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (name, location, rating, comment, trip_name, now),
             )
             conn.commit()
-            review = row_to_dict(conn.execute("SELECT * FROM reviews WHERE id = ?", (cur.lastrowid,)).fetchone())
+            review = row_to_dict(conn.execute("SELECT * FROM reviews WHERE id = ?", (new_id,)).fetchone())
             self._send_json(201, {"review": review, "message": "Thank you! Your review has been published."})
             return
 
@@ -674,7 +705,8 @@ class VoyageHandler(BaseHTTPRequestHandler):
             highlights = body.get("highlights") or []
             if isinstance(highlights, str):
                 highlights = [h.strip() for h in highlights.split(",") if h.strip()]
-            cur = conn.execute(
+            new_id = insert_returning_id(
+                conn,
                 """INSERT INTO tour_packages (name, category, starting_location, destination, duration, distance_km,
                    car_type, car_id, price, description, highlights_json, image_url, is_popular, is_active, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -697,7 +729,7 @@ class VoyageHandler(BaseHTTPRequestHandler):
                 ),
             )
             conn.commit()
-            tour = row_to_dict(conn.execute("SELECT * FROM tour_packages WHERE id = ?", (cur.lastrowid,)).fetchone())
+            tour = row_to_dict(conn.execute("SELECT * FROM tour_packages WHERE id = ?", (new_id,)).fetchone())
             tour["highlights"] = json.loads(tour["highlights_json"] or "[]")
             self._send_json(201, {"tour": tour})
             return
@@ -713,7 +745,8 @@ class VoyageHandler(BaseHTTPRequestHandler):
             features = body.get("features") or []
             if isinstance(features, str):
                 features = [f.strip() for f in features.split(",") if f.strip()]
-            cur = conn.execute(
+            new_id = insert_returning_id(
+                conn,
                 """INSERT INTO cars (name, category, model, seating_capacity, transmission, fuel_type, ac,
                    base_fare, per_km_rate, daily_rate, registration_number, image_url, features_json, is_available, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -736,7 +769,7 @@ class VoyageHandler(BaseHTTPRequestHandler):
                 ),
             )
             conn.commit()
-            car = row_to_dict(conn.execute("SELECT * FROM cars WHERE id = ?", (cur.lastrowid,)).fetchone())
+            car = row_to_dict(conn.execute("SELECT * FROM cars WHERE id = ?", (new_id,)).fetchone())
             car["features"] = json.loads(car["features_json"] or "[]")
             self._send_json(201, {"car": car})
             return
@@ -750,7 +783,8 @@ class VoyageHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Driver name and phone are required."})
                 return
             now = datetime.now().isoformat(timespec="seconds")
-            cur = conn.execute(
+            new_id = insert_returning_id(
+                conn,
                 """INSERT INTO drivers (name, phone, whatsapp_number, license_number, experience_years, rating,
                    car_model, car_registration_number, car_id, profile_image, is_available, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -770,7 +804,7 @@ class VoyageHandler(BaseHTTPRequestHandler):
                 ),
             )
             conn.commit()
-            driver = row_to_dict(conn.execute("SELECT * FROM drivers WHERE id = ?", (cur.lastrowid,)).fetchone())
+            driver = row_to_dict(conn.execute("SELECT * FROM drivers WHERE id = ?", (new_id,)).fetchone())
             self._send_json(201, {"driver": driver})
             return
 
@@ -880,7 +914,7 @@ class VoyageHandler(BaseHTTPRequestHandler):
                     body.get("duration", prev["duration"]),
                     float(body.get("distance_km", prev["distance_km"])),
                     body.get("car_type", prev["car_type"]),
-                    body.get("car_id", prev["car_id"]),
+                    _parse_optional_int(body, "car_id", prev["car_id"]),
                     float(body.get("price", prev["price"])),
                     body.get("description", prev["description"]),
                     h_json,
@@ -963,7 +997,7 @@ class VoyageHandler(BaseHTTPRequestHandler):
                     float(body.get("rating", prev["rating"])),
                     body.get("car_model", prev["car_model"]),
                     body.get("car_registration_number", prev["car_registration_number"]),
-                    body.get("car_id", prev["car_id"]),
+                    _parse_optional_int(body, "car_id", prev["car_id"]),
                     1 if body.get("is_available", prev["is_available"]) else 0,
                     driver_id,
                 ),

@@ -5,3 +5,5 @@ __pycache__/
 *.db-shm
 .session_secret
 .env
+.env.*
+!.env.example

@@ -1,17 +1,116 @@
-"""SQLite database schema, connection management, and initial data seeding for Surendra Car Travels."""
+"""Database schema, connection management (SQLite locally, Neon PostgreSQL in production), and initial data seeding."""
 
 import json
 import os
 import sqlite3
 from datetime import datetime, timedelta
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from auth import hash_password
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "car_booking.db")
 
 
-def get_connection() -> sqlite3.Connection:
+def get_database_url() -> str:
+    return os.environ.get("DATABASE_URL", "").strip()
+
+
+def is_postgres() -> bool:
+    return bool(get_database_url())
+
+
+def _translate_sql_to_postgres(sql: str) -> str:
+    """Convert SQLite '?' placeholders to PostgreSQL '%s' outside single-quoted string literals."""
+    out: List[str] = []
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            if in_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            in_quote = not in_quote
+            out.append(ch)
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class PostgresCursorWrapper:
+    """Thin wrapper around a psycopg cursor supporting index and key access."""
+
+    def __init__(self, cur: Any) -> None:
+        self._cur = cur
+
+    def fetchone(self) -> Any:
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        return _PostgresRow(row)
+
+    def fetchall(self) -> List[Any]:
+        return [_PostgresRow(r) for r in self._cur.fetchall()]
+
+    @property
+    def lastrowid(self) -> Optional[int]:
+        return None
+
+
+class _PostgresRow(dict):
+    """Dict subclass that also supports integer positional indexing like sqlite3.Row."""
+
+    def __init__(self, mapping: Dict[str, Any]) -> None:
+        super().__init__(mapping)
+        self._values = list(mapping.values())
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class PostgresConnectionWrapper:
+    """Adapter exposing sqlite3.Connection-compatible methods over a psycopg connection."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> PostgresCursorWrapper:
+        pg_sql = _translate_sql_to_postgres(sql)
+        cur = self._conn.cursor()
+        cur.execute(pg_sql, tuple(params) if params else None)
+        return PostgresCursorWrapper(cur)
+
+    def executemany(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> None:
+        pg_sql = _translate_sql_to_postgres(sql)
+        with self._conn.cursor() as cur:
+            cur.executemany(pg_sql, [tuple(p) for p in seq_of_params])
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def get_connection() -> Any:
+    db_url = get_database_url()
+    if db_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        conn = psycopg.connect(db_url, row_factory=dict_row, connect_timeout=5)
+        return PostgresConnectionWrapper(conn)
+
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -19,184 +118,216 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+def insert_returning_id(conn: Any, sql: str, params: Sequence[Any] = ()) -> int:
+    """Execute an INSERT statement and return the newly generated primary key id."""
+    if isinstance(conn, PostgresConnectionWrapper):
+        pg_sql = sql.rstrip().rstrip(";")
+        if "RETURNING" not in pg_sql.upper():
+            pg_sql = f"{pg_sql} RETURNING id"
+        row = conn.execute(pg_sql, params).fetchone()
+        return int(row["id"])
+    cur = conn.execute(sql, params)
+    return int(cur.lastrowid)
+
+
+SCHEMA_STATEMENTS: List[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        phone TEXT NOT NULL DEFAULT '',
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'admin' CHECK(role IN ('customer', 'admin')),
+        address TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS password_resets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        email TEXT NOT NULL,
+        otp_code TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cars (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        model TEXT NOT NULL,
+        seating_capacity INTEGER NOT NULL,
+        transmission TEXT NOT NULL DEFAULT 'Automatic',
+        fuel_type TEXT NOT NULL DEFAULT 'Petrol',
+        ac INTEGER NOT NULL DEFAULT 1,
+        base_fare REAL NOT NULL DEFAULT 0,
+        per_km_rate REAL NOT NULL,
+        daily_rate REAL NOT NULL,
+        registration_number TEXT NOT NULL,
+        image_url TEXT NOT NULL,
+        features_json TEXT NOT NULL DEFAULT '[]',
+        is_available INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tour_packages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        starting_location TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        duration TEXT NOT NULL,
+        distance_km REAL NOT NULL DEFAULT 0,
+        car_type TEXT NOT NULL,
+        car_id INTEGER,
+        price REAL NOT NULL,
+        description TEXT NOT NULL,
+        highlights_json TEXT NOT NULL DEFAULT '[]',
+        image_url TEXT NOT NULL,
+        is_popular INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE SET NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS drivers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        whatsapp_number TEXT NOT NULL,
+        license_number TEXT NOT NULL,
+        experience_years INTEGER NOT NULL DEFAULT 5,
+        rating REAL NOT NULL DEFAULT 4.9,
+        car_model TEXT NOT NULL,
+        car_registration_number TEXT NOT NULL,
+        car_id INTEGER,
+        profile_image TEXT NOT NULL DEFAULT '',
+        is_available INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE SET NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bookings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        booking_id TEXT NOT NULL UNIQUE,
+        user_id INTEGER,
+        tour_package_id INTEGER,
+        trip_type TEXT NOT NULL,
+        pickup_location TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        pickup_date TEXT NOT NULL,
+        pickup_time TEXT NOT NULL,
+        return_date TEXT DEFAULT '',
+        distance_km REAL NOT NULL DEFAULT 50,
+        passengers INTEGER NOT NULL DEFAULT 1,
+        car_type TEXT NOT NULL,
+        car_id INTEGER,
+        customer_name TEXT NOT NULL,
+        customer_phone TEXT NOT NULL,
+        customer_email TEXT NOT NULL DEFAULT '',
+        additional_requirements TEXT DEFAULT '',
+        base_amount REAL NOT NULL DEFAULT 0,
+        distance_amount REAL NOT NULL DEFAULT 0,
+        extra_charges REAL NOT NULL DEFAULT 0,
+        discount_amount REAL NOT NULL DEFAULT 0,
+        tax_amount REAL NOT NULL DEFAULT 0,
+        estimated_price REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending', 'Confirmed', 'Completed', 'Cancelled')),
+        driver_id INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+        FOREIGN KEY (tour_package_id) REFERENCES tour_packages(id) ON DELETE SET NULL,
+        FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE SET NULL,
+        FOREIGN KEY (driver_id) REFERENCES drivers(id) ON DELETE SET NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pricing_config (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL,
+        value TEXT NOT NULL,
+        unit TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_name TEXT NOT NULL,
+        location TEXT NOT NULL,
+        rating REAL NOT NULL DEFAULT 5.0,
+        comment TEXT NOT NULL,
+        trip_name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS contact_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL,
+        message TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'New' CHECK(status IN ('New', 'Read', 'Replied')),
+        admin_reply TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS notifications_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        booking_id TEXT DEFAULT '',
+        channel TEXT NOT NULL CHECK(channel IN ('email', 'whatsapp')),
+        recipient_type TEXT NOT NULL CHECK(recipient_type IN ('customer', 'admin')),
+        recipient TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'simulated',
+        provider TEXT NOT NULL DEFAULT '',
+        external_link TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+]
+
+
+def _ddl_for_postgres(stmt: str) -> str:
+    return (
+        stmt.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+        .replace(" REAL ", " DOUBLE PRECISION ")
+    )
+
+
 def init_db() -> None:
     conn = get_connection()
+    pg = isinstance(conn, PostgresConnectionWrapper)
     try:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                phone TEXT NOT NULL DEFAULT '',
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'admin' CHECK(role IN ('customer', 'admin')),
-                address TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS password_resets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                email TEXT NOT NULL,
-                otp_code TEXT NOT NULL,
-                token TEXT NOT NULL UNIQUE,
-                expires_at TEXT NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS cars (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                category TEXT NOT NULL,
-                model TEXT NOT NULL,
-                seating_capacity INTEGER NOT NULL,
-                transmission TEXT NOT NULL DEFAULT 'Automatic',
-                fuel_type TEXT NOT NULL DEFAULT 'Petrol',
-                ac INTEGER NOT NULL DEFAULT 1,
-                base_fare REAL NOT NULL DEFAULT 0,
-                per_km_rate REAL NOT NULL,
-                daily_rate REAL NOT NULL,
-                registration_number TEXT NOT NULL,
-                image_url TEXT NOT NULL,
-                features_json TEXT NOT NULL DEFAULT '[]',
-                is_available INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tour_packages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                category TEXT NOT NULL,
-                starting_location TEXT NOT NULL,
-                destination TEXT NOT NULL,
-                duration TEXT NOT NULL,
-                distance_km REAL NOT NULL DEFAULT 0,
-                car_type TEXT NOT NULL,
-                car_id INTEGER,
-                price REAL NOT NULL,
-                description TEXT NOT NULL,
-                highlights_json TEXT NOT NULL DEFAULT '[]',
-                image_url TEXT NOT NULL,
-                is_popular INTEGER NOT NULL DEFAULT 0,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS drivers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                phone TEXT NOT NULL,
-                whatsapp_number TEXT NOT NULL,
-                license_number TEXT NOT NULL,
-                experience_years INTEGER NOT NULL DEFAULT 5,
-                rating REAL NOT NULL DEFAULT 4.9,
-                car_model TEXT NOT NULL,
-                car_registration_number TEXT NOT NULL,
-                car_id INTEGER,
-                profile_image TEXT NOT NULL DEFAULT '',
-                is_available INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS bookings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                booking_id TEXT NOT NULL UNIQUE,
-                user_id INTEGER,
-                tour_package_id INTEGER,
-                trip_type TEXT NOT NULL,
-                pickup_location TEXT NOT NULL,
-                destination TEXT NOT NULL,
-                pickup_date TEXT NOT NULL,
-                pickup_time TEXT NOT NULL,
-                return_date TEXT DEFAULT '',
-                distance_km REAL NOT NULL DEFAULT 50,
-                passengers INTEGER NOT NULL DEFAULT 1,
-                car_type TEXT NOT NULL,
-                car_id INTEGER,
-                customer_name TEXT NOT NULL,
-                customer_phone TEXT NOT NULL,
-                customer_email TEXT NOT NULL DEFAULT '',
-                additional_requirements TEXT DEFAULT '',
-                base_amount REAL NOT NULL DEFAULT 0,
-                distance_amount REAL NOT NULL DEFAULT 0,
-                extra_charges REAL NOT NULL DEFAULT 0,
-                discount_amount REAL NOT NULL DEFAULT 0,
-                tax_amount REAL NOT NULL DEFAULT 0,
-                estimated_price REAL NOT NULL,
-                status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending', 'Confirmed', 'Completed', 'Cancelled')),
-                driver_id INTEGER,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
-                FOREIGN KEY (tour_package_id) REFERENCES tour_packages(id) ON DELETE SET NULL,
-                FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE SET NULL,
-                FOREIGN KEY (driver_id) REFERENCES drivers(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS pricing_config (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                key TEXT NOT NULL UNIQUE,
-                label TEXT NOT NULL,
-                value TEXT NOT NULL,
-                unit TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS reviews (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                customer_name TEXT NOT NULL,
-                location TEXT NOT NULL,
-                rating REAL NOT NULL DEFAULT 5.0,
-                comment TEXT NOT NULL,
-                trip_name TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS contact_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL,
-                phone TEXT NOT NULL DEFAULT '',
-                subject TEXT NOT NULL,
-                message TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'New' CHECK(status IN ('New', 'Read', 'Replied')),
-                admin_reply TEXT DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS notifications_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                booking_id TEXT DEFAULT '',
-                channel TEXT NOT NULL CHECK(channel IN ('email', 'whatsapp')),
-                recipient_type TEXT NOT NULL CHECK(recipient_type IN ('customer', 'admin')),
-                recipient TEXT NOT NULL,
-                subject TEXT NOT NULL DEFAULT '',
-                body TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'simulated',
-                provider TEXT NOT NULL DEFAULT '',
-                external_link TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-            """
-        )
+        for stmt in SCHEMA_STATEMENTS:
+            ddl = _ddl_for_postgres(stmt) if pg else stmt
+            conn.execute(ddl)
         conn.commit()
         seed_initial_data(conn)
     finally:
         conn.close()
 
 
-def seed_initial_data(conn: sqlite3.Connection) -> None:
+def seed_reference_data(conn: Any) -> Dict[str, int]:
+    """Idempotently seed only reference tables (pricing_config, cars, tour_packages, drivers)."""
     now = datetime.now().isoformat(timespec="seconds")
-    today = datetime.now().strftime("%Y-%m-%d")
-    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-    next_week = (datetime.now() + timedelta(days=4)).strftime("%Y-%m-%d")
-    last_week = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
+    inserted: Dict[str, int] = {"pricing_config": 0, "cars": 0, "tour_packages": 0, "drivers": 0}
 
     if conn.execute("SELECT COUNT(*) FROM pricing_config").fetchone()[0] == 0:
         configs = [
@@ -217,12 +348,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
             "INSERT INTO pricing_config (key, label, value, unit, description, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
             [(k, l, v, u, d, now) for k, l, v, u, d in configs],
         )
-
-    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-        conn.execute(
-            "INSERT INTO users (name, email, phone, password_hash, role, address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("Surendra Admin", "surendra7997462@gmail.com", "+919390366266", hash_password("Admin@123"), "admin", "Rajahmundry, Andhra Pradesh", now),
-        )
+        inserted["pricing_config"] = len(configs)
 
     if conn.execute("SELECT COUNT(*) FROM cars").fetchone()[0] == 0:
         cars = [
@@ -318,8 +444,13 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             cars,
         )
+        inserted["cars"] = len(cars)
 
     if conn.execute("SELECT COUNT(*) FROM tour_packages").fetchone()[0] == 0:
+        car_id_by_name = {
+            r["name"]: r["id"]
+            for r in conn.execute("SELECT id, name FROM cars").fetchall()
+        }
         tours = [
             (
                 "Rajahmundry & Konaseema Local City Tour",
@@ -329,7 +460,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "1 Day / 65 km",
                 65,
                 "Sedan",
-                1,
+                car_id_by_name.get("Maruti Swift Dzire (White)"),
                 975,
                 "Explore Godavari Bridge, Dowleswaram Barrage, Kadiyam nurseries, and lush Konaseema canals starting from Rajahmundry in a White Swift Dzire (65 km × ₹15/km).",
                 json.dumps(["Pickup in Rajahmundry", "White Swift Dzire ₹15/km", "Exact map km pricing", "Godavari & Kadiyam stops"]),
@@ -346,7 +477,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "1 Day / 88 km",
                 88,
                 "Adventure SUV",
-                5,
+                car_id_by_name.get("Mahindra Thar 4x4 (Black)"),
                 1936,
                 "Scenic Eastern Ghats forest drive from Rajahmundry to Amruthadhara & Jalatarangini waterfalls in a Black Mahindra Thar (88 km × ₹22/km).",
                 json.dumps(["Pickup near Rajahmundry", "Black Thar 4x4 ₹22/km", "Waterfalls & bamboo chicken", "Exact map distance fare"]),
@@ -363,7 +494,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "1 Day / 84 km",
                 84,
                 "MUV",
-                2,
+                car_id_by_name.get("Maruti Ertiga (White)"),
                 1428,
                 "Comfortable family darshan & coastal trip from Rajahmundry to Annavaram Temple & Kakinada Beach in a White Maruti Ertiga (84 km × ₹17/km).",
                 json.dumps(["7-Seater White Ertiga", "₹17/km exact map fare", "Doorstep Rajahmundry pickup", "Senior-friendly comfort"]),
@@ -380,7 +511,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "2 Days / 565 km",
                 565,
                 "Premium MPV",
-                3,
+                car_id_by_name.get("Kia Carens (White)"),
                 11300,
                 "Direct pilgrimage journey from Rajahmundry to Tirupati & Tirumala in a spacious White Kia Carens (565 km × ₹20/km).",
                 json.dumps(["White Kia Carens ₹20/km", "Pickup near Rajahmundry", "Direct highway cruise", "24/7 WhatsApp support"]),
@@ -397,7 +528,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "Transfer / 18 km",
                 18,
                 "Sedan",
-                1,
+                car_id_by_name.get("Maruti Swift Dzire (White)"),
                 270,
                 "Punctual flight-tracked pickup from Rajahmundry Airport (Madhurapudi) to anywhere in Rajahmundry or nearby towns (18 km × ₹15/km).",
                 json.dumps(["Madhurapudi Airport RJA", "White Swift Dzire ₹15/km", "Exact map km fare", "24/7 flight tracking"]),
@@ -414,7 +545,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "2 Days / 295 km",
                 295,
                 "SUV",
-                4,
+                car_id_by_name.get("Toyota Innova Crysta (White)"),
                 7080,
                 "Relaxing mountain & coastal getaway from Rajahmundry to Vizag & Araku coffee valleys in a White Toyota Innova Crysta (295 km × ₹24/km).",
                 json.dumps(["White Innova Crysta ₹24/km", "Rajahmundry pickup", "Araku & Borra Caves", "All-India tourist permit"]),
@@ -431,7 +562,7 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                 "Outstation / 415 km",
                 415,
                 "MUV",
-                2,
+                car_id_by_name.get("Maruti Ertiga (White)"),
                 7055,
                 "Direct Rajahmundry pickup to Hyderabad, Vijayawada, Bengaluru, Chennai, Goa, Agra, or anywhere across India at exact map km rates (415 km × ₹17/km).",
                 json.dumps(["Pickup near Rajahmundry", "Drop All Over India", "White Ertiga ₹17/km", "Instant Email & WA alert"]),
@@ -447,14 +578,19 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             tours,
         )
+        inserted["tour_packages"] = len(tours)
 
     if conn.execute("SELECT COUNT(*) FROM drivers").fetchone()[0] == 0:
+        car_id_by_name = {
+            r["name"]: r["id"]
+            for r in conn.execute("SELECT id, name FROM cars").fetchall()
+        }
         drivers = [
-            ("Surendra Reddy", "+919390366266", "+919390366266", "AP05-2015-004120", 10, 4.96, "Toyota Innova Crysta (White)", "AP-05-ST-2424", 4, "", 1, now),
-            ("Rajesh Kumar", "+919840551122", "+919840551122", "AP05-2016-004821", 9, 4.92, "Maruti Swift Dzire (White)", "AP-05-ST-1515", 1, "", 1, now),
-            ("Suresh Babu", "+919840553344", "+919840553344", "AP05-2014-009310", 12, 4.94, "Maruti Ertiga (White)", "AP-05-ST-1717", 2, "", 1, now),
-            ("Vikram Rathore", "+919840557788", "+919840557788", "AP05-2017-002190", 8, 4.90, "Kia Carens (White)", "AP-05-ST-2020", 3, "", 1, now),
-            ("Karthik Varma", "+919840559900", "+919840559900", "AP05-2018-006543", 7, 4.88, "Mahindra Thar 4x4 (Black)", "AP-05-ST-4444", 5, "", 1, now),
+            ("Surendra Reddy", "+919390366266", "+919390366266", "AP05-2015-004120", 10, 4.96, "Toyota Innova Crysta (White)", "AP-05-ST-2424", car_id_by_name.get("Toyota Innova Crysta (White)"), "", 1, now),
+            ("Rajesh Kumar", "+919840551122", "+919840551122", "AP05-2016-004821", 9, 4.92, "Maruti Swift Dzire (White)", "AP-05-ST-1515", car_id_by_name.get("Maruti Swift Dzire (White)"), "", 1, now),
+            ("Suresh Babu", "+919840553344", "+919840553344", "AP05-2014-009310", 12, 4.94, "Maruti Ertiga (White)", "AP-05-ST-1717", car_id_by_name.get("Maruti Ertiga (White)"), "", 1, now),
+            ("Vikram Rathore", "+919840557788", "+919840557788", "AP05-2017-002190", 8, 4.90, "Kia Carens (White)", "AP-05-ST-2020", car_id_by_name.get("Kia Carens (White)"), "", 1, now),
+            ("Karthik Varma", "+919840559900", "+919840559900", "AP05-2018-006543", 7, 4.88, "Mahindra Thar 4x4 (Black)", "AP-05-ST-4444", car_id_by_name.get("Mahindra Thar 4x4 (Black)"), "", 1, now),
         ]
         conn.executemany(
             """INSERT INTO drivers (name, phone, whatsapp_number, license_number, experience_years, rating,
@@ -462,6 +598,29 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             drivers,
         )
+        inserted["drivers"] = len(drivers)
+
+    return inserted
+
+
+def seed_initial_data(conn: Any) -> None:
+    now = datetime.now().isoformat(timespec="seconds")
+    today = datetime.now().strftime("%Y-%m-%d")
+    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    last_week = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
+
+    seed_reference_data(conn)
+
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        is_prod = bool(os.environ.get("VERCEL") or get_database_url())
+        admin_pw = os.environ.get("ADMIN_INITIAL_PASSWORD", "").strip()
+        if not admin_pw and not is_prod:
+            admin_pw = "Admin@123"
+        if admin_pw:
+            conn.execute(
+                "INSERT INTO users (name, email, phone, password_hash, role, address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("Surendra Admin", "surendra7997462@gmail.com", "+919390366266", hash_password(admin_pw), "admin", "Rajahmundry, Andhra Pradesh", now),
+            )
 
     if conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0] == 0:
         sample_bookings = [
@@ -515,14 +674,14 @@ def seed_initial_data(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def get_pricing_config_map(conn: sqlite3.Connection) -> Dict[str, str]:
+def get_pricing_config_map(conn: Any) -> Dict[str, str]:
     rows = conn.execute("SELECT key, value FROM pricing_config").fetchall()
     return {r["key"]: r["value"] for r in rows}
 
 
-def row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+def row_to_dict(row: Any) -> Dict[str, Any]:
     return dict(row) if row is not None else {}
 
 
-def rows_to_list(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+def rows_to_list(rows: Sequence[Any]) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]

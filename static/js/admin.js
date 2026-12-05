@@ -30,7 +30,7 @@ export async function renderAdminPage(container, navigate, refreshBootstrap) {
             <form id="admin-login-form" class="form-grid" style="grid-template-columns:1fr;">
             <div class="form-group">
               <label for="adm-email">Admin Email</label>
-              <input id="adm-email" type="email" class="input" required value="surendra7997462@gmail.com" />
+              <input id="adm-email" type="email" class="input" required placeholder="Enter admin email" />
             </div>
             <div class="form-group">
               <label for="adm-pw">Password</label>
@@ -38,10 +38,6 @@ export async function renderAdminPage(container, navigate, refreshBootstrap) {
             </div>
             <button type="submit" class="btn btn-primary btn-lg">Sign In to Admin Dashboard</button>
           </form>
-          <div class="alert alert-info" style="margin-top:16px;margin-bottom:0;font-size:0.83rem;">
-            <strong>Demo Admin Credentials:</strong><br/>
-            Email: <code>surendra7997462@gmail.com</code> &nbsp;|&nbsp; Password: <code>Admin@123</code>
-          </div>
           </div>
         </div>
       </section>
